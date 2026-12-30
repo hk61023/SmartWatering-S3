@@ -1,5 +1,6 @@
 # SmartWatering-S3 双层转接母板 · Android 管理端 App
 #嘉立创EDA AI生态热身赛
+
 面向 **SmartWatering-S3 双层转接母板（WaterS3 V4 / ESP32-S3）** 智能多路自动浇花系统的原生 Android 管理端应用，采用 **Kotlin + Jetpack Compose (Material 3) + OkHttp + SQLite** 开发，整体采用博朗复古科技风设计（风格 C）。
 
 ## 下载与安装
