@@ -1,0 +1,34 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left botanical leaf (clean white) -->
+    <path
+        android:fillColor="#F4F3EF"
+        android:pathData="M52,70 C36,68 25,54 27,36 C42,36 54,48 52,70 Z" />
+    <path
+        android:strokeColor="#0F766E"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:pathData="M34,43 C41,51 47,60 52,70" />
+    <!-- Right water drop (crisp white) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M62,28 C62,28 80,49 80,62 C80,72 72,79 62,79 C52,79 44,72 44,62 C44,49 62,28 62,28 Z" />
+    <!-- Inner droplet cut accent -->
+    <path
+        android:fillColor="#0F766E"
+        android:fillAlpha="0.22"
+        android:pathData="M62,40 C62,40 72,53 72,61 C72,67 67.5,71 62,71 C56.5,71 52,67 52,61 C52,53 62,40 62,40 Z" />
+    <!-- Mustard yellow Braun indicator dot -->
+    <path
+        android:fillColor="#EAB308"
+        android:pathData="M62,56 a5.5,5.5 0 1,0 0,11 a5.5,5.5 0 1,0 0,-11 z" />
+    <!-- Stem base -->
+    <path
+        android:strokeColor="#EAB308"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:pathData="M34,79 L74,79" />
+</vector>
