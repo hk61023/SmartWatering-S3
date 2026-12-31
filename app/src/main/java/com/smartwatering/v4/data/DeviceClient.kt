@@ -48,6 +48,11 @@ class DeviceClient(
         .retryOnConnectionFailure(false) // 关键红线：禁止 OkHttp 自动重试 POST
         .build()
 
+    // ESP32-S3 80MHz 发起外部 HTTPS（如微信推送）耗时较长，单独放宽读超时且仍禁自动重试
+    private val longTimeoutClient: OkHttpClient = httpClient.newBuilder()
+        .readTimeout(12, TimeUnit.SECONDS)
+        .build()
+
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private fun normalizeUrl(raw: String): String =
@@ -62,9 +67,12 @@ class DeviceClient(
         return this
     }
 
-    private fun executeRequest(request: Request): Triple<Boolean, Int?, Pair<String, Boolean>> {
+    private fun executeRequest(
+        request: Request,
+        client: OkHttpClient = httpClient
+    ): Triple<Boolean, Int?, Pair<String, Boolean>> {
         return try {
-            httpClient.newCall(request).execute().use { resp ->
+            client.newCall(request).execute().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 Triple(resp.isSuccessful, resp.code, bodyStr to false)
             }
@@ -598,7 +606,7 @@ class DeviceClient(
             ConnectionMode.SANDBOX -> ClientResult(ok = true, data = "沙盒模拟发送测试提醒成功（未实际推送）", httpCode = 200, message = "沙盒模拟发送测试提醒成功（未实际推送）")
             ConnectionMode.DIRECT_LAN -> {
                 val req = Request.Builder().url("${normalizeUrl(profile.lanBaseUrl)}/api/test_wechat").post(FormBody.Builder().build()).attachOptionalToken(profile.apiToken).build()
-                postSimple(req, "测试通知已触发")
+                postSimple(req, "测试通知已触发", longTimeoutClient)
             }
             ConnectionMode.BACKEND_V4 -> ClientResult(ok = false, message = "测试通知请在「局域网直连」下操作")
         }
@@ -619,8 +627,12 @@ class DeviceClient(
         postSimple(req, "已向 V4 后台注册设备")
     }
 
-    private fun postSimple(request: Request, okMsg: String): ClientResult<String> {
-        val (success, code, pair) = executeRequest(request)
+    private fun postSimple(
+        request: Request,
+        okMsg: String,
+        client: OkHttpClient = httpClient
+    ): ClientResult<String> {
+        val (success, code, pair) = executeRequest(request, client)
         val (body, timedOut) = pair
         val msg = extractHumanMessage(body, success, code, okMsg, "操作失败")
         return ClientResult(

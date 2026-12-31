@@ -39,6 +39,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.smartwatering.v4.model.UiMode
+import com.smartwatering.v4.model.WX_PROVIDER_OPTIONS
 import com.smartwatering.v4.ui.theme.BraunColors
 import com.smartwatering.v4.ui.theme.TabularNumStyle
 import kotlin.math.round
@@ -213,7 +214,7 @@ fun SettingsScreen(
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        listOf(0 to "关闭", 1 to "Server酱", 2 to "PushPlus").forEach { (id, label) ->
+                        WX_PROVIDER_OPTIONS.forEach { (id, label) ->
                             val selected = wxProvider == id
                             OutlinedButton(
                                 onClick = { wxProvider = id },
@@ -472,7 +473,7 @@ fun SettingsScreen(
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        listOf(0 to "关闭", 1 to "Server酱", 2 to "PushPlus").forEach { (id, label) ->
+                        WX_PROVIDER_OPTIONS.forEach { (id, label) ->
                             OutlinedButton(
                                 onClick = { wxProvider = id },
                                 modifier = Modifier.weight(1f),

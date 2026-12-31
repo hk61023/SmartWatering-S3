@@ -11,8 +11,8 @@ android {
         applicationId = "com.smartwatering.v4"
         minSdk = 26
         targetSdk = 34
-        versionCode = 420
-        versionName = "4.2.0"
+        versionCode = 430
+        versionName = "4.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

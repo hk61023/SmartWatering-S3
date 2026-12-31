@@ -52,6 +52,16 @@ val WATER_PRESETS: List<WaterPreset> = listOf(
 )
 
 /**
+ * 微信推送平台 ID 映射（严格与固件 SmartWatering.ino / web_ui.h 保持一致）：
+ * 0 = 关闭, 1 = PushPlus, 2 = Server酱 (Turbo)
+ */
+val WX_PROVIDER_OPTIONS: List<Pair<Int, String>> = listOf(
+    0 to "关闭",
+    2 to "Server酱",
+    1 to "PushPlus"
+)
+
+/**
  * 数据新鲜度（严格遵循 V4 交接文档与主策略审核红线）
  */
 enum class Freshness(val label: String) {

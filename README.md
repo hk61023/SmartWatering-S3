@@ -5,12 +5,12 @@
 
 ## 下载与安装
 
-请前往本仓库 [Releases](https://github.com/hk61023/SmartWatering-S3/releases) 页面下载最新预编译安装包 **`WaterS3-Manager-v4.2.0.apk`**：
+请前往本仓库 [Releases](https://github.com/hk61023/SmartWatering-S3/releases) 页面下载最新预编译安装包 **`WaterS3-Manager-v4.3.0.apk`**：
 
 - **包名**：`com.smartwatering.v4`
-- **当前版本**：`v4.2.0`（`versionCode 420`）
+- **当前版本**：`v4.3.0`（`versionCode 430`）
 - **系统要求**：Android 8.0 及以上（`minSdk 26` / `targetSdk 34`）
-- **SHA-256**：`13428387735A710B677749CFA2ED0E481FA713D2B24DC9C82074EEBD5620AECE`
+- **SHA-256**：`AAD3AEFC0FB784AE768E156C63D01A8EA258DA5E5AD9C446FBD7F9C809380B6E`
 
 ## 核心特性
 

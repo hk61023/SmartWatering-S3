@@ -8,6 +8,7 @@ import com.smartwatering.v4.model.AcceptanceScenario
 import com.smartwatering.v4.model.ChannelState
 import com.smartwatering.v4.model.Freshness
 import com.smartwatering.v4.model.WATER_PRESETS
+import com.smartwatering.v4.model.WX_PROVIDER_OPTIONS
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -312,5 +313,16 @@ class AutomatedV4AcceptanceTest {
         val msgErr = DeviceClient.extractHumanMessage(rawErrNoMsg, false, 409, "成功", "启动被拒绝")
         assertEquals("启动被拒绝 (HTTP 409)", msgErr)
         assertFalse(msgErr.contains("{"))
+    }
+
+    // ---------------- 5. 微信平台 ID 映射契约测试 ----------------
+
+    @Test
+    fun wxProviderMappingMatchesFirmwareContract() {
+        val map = WX_PROVIDER_OPTIONS.toMap()
+        assertEquals(3, map.size)
+        assertEquals("关闭", map[0])
+        assertEquals("PushPlus", map[1])
+        assertEquals("Server酱", map[2])
     }
 }
