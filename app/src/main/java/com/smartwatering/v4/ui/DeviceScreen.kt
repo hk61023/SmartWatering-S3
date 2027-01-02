@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -76,7 +77,8 @@ fun DeviceScreen(
         token: String
     ) -> Unit,
     onSwitchMode: (ConnectionMode, String, String, String) -> Unit,
-    onVerifyUnconfirmed: (CommandAudit) -> Unit
+    onVerifyUnconfirmed: (CommandAudit) -> Unit,
+    onOpenProvisioning: (initialTab: Int) -> Unit = {}
 ) {
     val active = state.activeDevice
     var showAddDialog by remember { mutableStateOf(false) }
@@ -101,12 +103,42 @@ fun DeviceScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         if (state.uiMode == UiMode.SIMPLE) {
-            // ================= 简单模式：一张主卡片连接我的浇花器 =================
+            // ================= 简单模式：配网引导 + 一张主卡片连接我的浇花器 =================
             item {
                 SectionHeader(
                     title = "连接我的浇花器",
-                    subtitle = "确保手机和浇花器连在同一个家庭 Wi-Fi 下"
+                    subtitle = "首次使用可连接设备热点配网，或直接自动搜索局域网绑定"
                 )
+            }
+            item {
+                BraunCard(
+                    backgroundColor = BraunColors.PineGreenSoft,
+                    borderColor = BraunColors.PineGreen,
+                    contentPadding = 12.dp
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { onOpenProvisioning(0) },
+                            colors = ButtonDefaults.buttonColors(containerColor = BraunColors.PineGreen),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                        ) {
+                            Text("热点配网", fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { onOpenProvisioning(1) },
+                            border = BorderStroke(1.dp, BraunColors.PineGreen),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(16.dp), tint = BraunColors.PineGreenDark)
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("自动搜索绑定", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = BraunColors.PineGreenDark)
+                        }
+                    }
+                }
             }
             item {
                 BraunCard(contentPadding = 16.dp) {
@@ -175,6 +207,18 @@ fun DeviceScreen(
                     title = "连接数据源与鉴权",
                     subtitle = "以 deviceId 为永久主键，避免用 IP 作为设备身份标识"
                 )
+            }
+            item {
+                OutlinedButton(
+                    onClick = { onOpenProvisioning(1) },
+                    border = BorderStroke(1.dp, BraunColors.PineGreen),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(16.dp), tint = BraunColors.PineGreen)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("热点配网 / 自动搜索 / IP 查找绑定 ESP32", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = BraunColors.PineGreenDark)
+                }
             }
             item {
                 BraunCard(contentPadding = 14.dp) {

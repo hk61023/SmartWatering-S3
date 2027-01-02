@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -52,6 +53,7 @@ import com.smartwatering.v4.ui.ChannelSheet
 import com.smartwatering.v4.ui.DeviceScreen
 import com.smartwatering.v4.ui.HistoryScreen
 import com.smartwatering.v4.ui.OverviewScreen
+import com.smartwatering.v4.ui.ProvisioningDialog
 import com.smartwatering.v4.ui.SettingsScreen
 import com.smartwatering.v4.ui.WateringViewModel
 import com.smartwatering.v4.ui.theme.BraunColors
@@ -84,6 +86,7 @@ private fun WaterS3App(vm: WateringViewModel) {
     val state by vm.uiState.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by remember { mutableIntStateOf(0) }
+    var provisioningInitialTab by remember { mutableStateOf<Int?>(null) }
 
     LaunchedEffect(Unit) {
         vm.toast.collect { msg ->
@@ -169,12 +172,17 @@ private fun WaterS3App(vm: WateringViewModel) {
                     onOpenChannelSheet = vm::openChannelSheet,
                     onToggleSimpleAuto = vm::toggleSimpleAutoMode,
                     onSetChannelInstalled = vm::setChannelInstalled,
-                    onGoDevicesTab = { selectedTab = 3 }
+                    onGoDevicesTab = { selectedTab = 3 },
+                    onOpenProvisioning = { tab ->
+                        vm.resetProvisioningMessages()
+                        provisioningInitialTab = tab
+                    }
                 )
 
                 1 -> HistoryScreen(
                     state = state,
-                    onChangeFilter = vm::setHistoryFilter
+                    onChangeFilter = vm::setHistoryFilter,
+                    onManualSync = vm::manualSyncAndCheckPush
                 )
 
                 2 -> SettingsScreen(
@@ -185,7 +193,8 @@ private fun WaterS3App(vm: WateringViewModel) {
                     onSaveWechat = vm::saveWechatSettings,
                     onTestWechat = vm::testWechat,
                     onUpdatePollInterval = vm::updatePollInterval,
-                    onExportCsv = vm::buildRedactedCsvExport
+                    onExportCsv = vm::buildRedactedCsvExport,
+                    onToggleAutoPushOnSync = vm::setAutoPushOnSync
                 )
 
                 3 -> DeviceScreen(
@@ -199,10 +208,30 @@ private fun WaterS3App(vm: WateringViewModel) {
                     onSwitchMode = { mode, lan, backend, tok ->
                         vm.switchConnectionMode(mode, lan, backend, tok)
                     },
-                    onVerifyUnconfirmed = vm::verifyUnconfirmedCommand
+                    onVerifyUnconfirmed = vm::verifyUnconfirmedCommand,
+                    onOpenProvisioning = { tab ->
+                        vm.resetProvisioningMessages()
+                        provisioningInitialTab = tab
+                    }
                 )
             }
         }
+    }
+
+    // 配网 / 局域网自动搜索 / IP 查找绑定弹窗
+    provisioningInitialTab?.let { initTab ->
+        ProvisioningDialog(
+            state = state,
+            initialTab = initTab,
+            onDismiss = { provisioningInitialTab = null },
+            onCheckApConnection = vm::checkApHotspotConnection,
+            onScanApWifi = vm::scanApWifiNetworks,
+            onSubmitApWifi = vm::submitApWifiConfig,
+            onStartDiscovery = vm::startLanDiscovery,
+            onStopDiscovery = vm::stopLanDiscovery,
+            onProbeManualIp = vm::probeManualIp,
+            onConfirmBind = vm::bindConfirmedDevice
+        )
     }
 
     // 点击通道卡弹出的配置与校准 Sheet

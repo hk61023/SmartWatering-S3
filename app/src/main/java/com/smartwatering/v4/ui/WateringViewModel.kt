@@ -6,14 +6,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.smartwatering.v4.data.AppDatabase
 import com.smartwatering.v4.data.DeviceClient
+import com.smartwatering.v4.data.LanDiscoveryScanner
 import com.smartwatering.v4.domain.SafetyRules
 import com.smartwatering.v4.model.AcceptanceScenario
+import com.smartwatering.v4.model.AutoSyncState
 import com.smartwatering.v4.model.ChannelSnapshot
 import com.smartwatering.v4.model.CmdStatus
 import com.smartwatering.v4.model.CommandAudit
 import com.smartwatering.v4.model.ConnectionMode
 import com.smartwatering.v4.model.DeviceProfile
 import com.smartwatering.v4.model.DeviceSnapshot
+import com.smartwatering.v4.model.DiscoveredDevice
 import com.smartwatering.v4.model.Freshness
 import com.smartwatering.v4.model.OnlineCountdownAnchor
 import com.smartwatering.v4.model.StartGuardResult
@@ -21,6 +24,7 @@ import com.smartwatering.v4.model.TelemetrySample
 import com.smartwatering.v4.model.UiMode
 import com.smartwatering.v4.model.V4HardwareSpec
 import com.smartwatering.v4.model.WateringEvent
+import com.smartwatering.v4.model.WifiScanNetwork
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -57,7 +61,23 @@ data class MainUiState(
     val historySamples: List<TelemetrySample> = emptyList(),
     val batterySamples: List<TelemetrySample> = emptyList(),
     val editingChannelId: Int? = null,
-    val isChannelDirty: Boolean = false
+    val isChannelDirty: Boolean = false,
+    val autoPushOnSync: Boolean = true,
+    val autoSyncState: AutoSyncState = AutoSyncState(),
+    val onlineAutoExtendedBannerUntilMs: Long = 0L,
+    val tickerNowMs: Long = System.currentTimeMillis(),
+    val isDiscoveringLan: Boolean = false,
+    val discoveryProgress: Pair<Int, Int> = 0 to 0,
+    val discoveredDevices: List<DiscoveredDevice> = emptyList(),
+    val manualProbeResult: DiscoveredDevice? = null,
+    val manualProbeError: String? = null,
+    val isProbingManualIp: Boolean = false,
+    val apStatusReady: Boolean = false,
+    val apDeviceInfo: DiscoveredDevice? = null,
+    val apScannedNetworks: List<WifiScanNetwork> = emptyList(),
+    val apWifiScanNotSupported: Boolean = false,
+    val isApWorking: Boolean = false,
+    val apStatusMessage: String? = null
 )
 
 class WateringViewModel(application: Application) : AndroidViewModel(application) {
@@ -66,7 +86,12 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
     private val client = DeviceClient()
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private val _uiState = MutableStateFlow(MainUiState(uiMode = loadSavedUiMode()))
+    private val _uiState = MutableStateFlow(
+        MainUiState(
+            uiMode = loadSavedUiMode(),
+            autoPushOnSync = loadAutoPushOnSync()
+        )
+    )
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private val _toast = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -77,7 +102,10 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
     private var onlineAnchor: OnlineCountdownAnchor? = null
     private var pollingJob: Job? = null
     private var tickerJob: Job? = null
+    private var discoveryJob: Job? = null
     private var lastSampleSavedMs: Long = 0L
+    private var lastSilentExtendMs: Long = 0L
+    private var isSyncRunning: Boolean = false
 
     init {
         bootstrapDevices()
@@ -88,6 +116,14 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
     private fun loadSavedUiMode(): UiMode {
         val raw = prefs.getString(KEY_UI_MODE, UiMode.SIMPLE.name)
         return runCatching { UiMode.valueOf(raw ?: UiMode.SIMPLE.name) }.getOrDefault(UiMode.SIMPLE)
+    }
+
+    private fun loadAutoPushOnSync(): Boolean = prefs.getBoolean(KEY_AUTO_PUSH_ON_SYNC, true)
+
+    fun setAutoPushOnSync(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_PUSH_ON_SYNC, enabled).apply()
+        _uiState.update { it.copy(autoPushOnSync = enabled) }
+        _toast.tryEmit(if (enabled) "已开启连上自动推送同步汇总" else "已关闭自动推送（仍会自动同步记录到 App）")
     }
 
     fun setUiMode(mode: UiMode) {
@@ -141,6 +177,11 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
     companion object {
         private const val PREFS_NAME = "waters3_prefs"
         private const val KEY_UI_MODE = "ui_mode"
+        private const val KEY_AUTO_PUSH_ON_SYNC = "auto_push_on_sync"
+        private const val KEY_TELEMETRY_CURSOR_PREFIX = "telemetry_cursor_"
+        private const val KEY_LAST_PUSHED_EVENT_PREFIX = "last_pushed_event_"
+        private const val KEY_LAST_PUSH_MS_PREFIX = "last_push_ms_"
+        private const val AP_DEFAULT_URL = "http://192.168.4.1"
         const val DEFAULT_DEVICE_ID = "WS3-84C7BB525E04"
         const val DEFAULT_DEVICE_NAME = "我的智能浇花器"
         const val DEFAULT_LAN_URL = "http://192.168.31.188"
@@ -212,7 +253,8 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
                     }
                     state.copy(
                         freshness = fresh,
-                        onlineRemainDisplaySec = remSec
+                        onlineRemainDisplaySec = remSec,
+                        tickerNowMs = now
                     )
                 }
             }
@@ -231,14 +273,72 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun manualRefresh() {
+        notifyUserOperation(deviceAlreadyTouched = false)
         viewModelScope.launch {
             refreshOnce(syncEvents = true)
-            _toast.tryEmit("已刷新状态与增量事件")
+            _toast.tryEmit("已刷新状态并检查未同步记录")
         }
     }
 
-    private suspend fun refreshOnce(syncEvents: Boolean) {
+    fun manualSyncAndCheckPush() {
+        notifyUserOperation(deviceAlreadyTouched = false)
+        viewModelScope.launch {
+            refreshOnce(syncEvents = true, forceSyncCheck = true)
+        }
+    }
+
+    /**
+     * 用户主动操作时自动续期深睡在线窗口（严禁在周期轮询中调用）。
+     * - deviceAlreadyTouched = true：已通过写接口/业务请求触碰 ESP32，本地立即重置单调锚点；
+     * - deviceAlreadyTouched = false：交互触发但未发写请求，节流 15s 静默调用 extend_online。
+     */
+    fun notifyUserOperation(deviceAlreadyTouched: Boolean) {
+        val st = _uiState.value
+        val snap = st.snapshot ?: return
+        val profile = st.activeDevice ?: return
+        if (!snap.deepSleepEnabled || st.freshness != Freshness.FRESH) return
+        val now = System.currentTimeMillis()
+        val fullRemain = snap.onlineWindowMin.coerceIn(1, 30) * 60
+        if (deviceAlreadyTouched) {
+            onlineAnchor = SafetyRules.updateOnlineAnchor(
+                previous = onlineAnchor,
+                snapshot = snap.copy(onlineRemainSec = fullRemain),
+                nowWallMs = now,
+                forceReset = true
+            )
+            _uiState.update {
+                it.copy(
+                    onlineRemainDisplaySec = fullRemain,
+                    onlineAutoExtendedBannerUntilMs = now + 3000L
+                )
+            }
+            return
+        }
+        if (now - lastSilentExtendMs < 15_000L) return
+        lastSilentExtendMs = now
+        viewModelScope.launch {
+            val res = client.extendOnline(profile)
+            if (res.ok) {
+                val t = System.currentTimeMillis()
+                onlineAnchor = SafetyRules.updateOnlineAnchor(
+                    previous = onlineAnchor,
+                    snapshot = snap.copy(onlineRemainSec = fullRemain),
+                    nowWallMs = t,
+                    forceReset = true
+                )
+                _uiState.update {
+                    it.copy(
+                        onlineRemainDisplaySec = fullRemain,
+                        onlineAutoExtendedBannerUntilMs = t + 3000L
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshOnce(syncEvents: Boolean, forceSyncCheck: Boolean = false) {
         val profile = _uiState.value.activeDevice ?: return
+        val wasFresh = _uiState.value.freshness == Freshness.FRESH
         _uiState.update { it.copy(isRefreshing = true) }
 
         val res = client.fetchStatus(profile)
@@ -270,8 +370,9 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
             // 更新设备表版本信息
             db.updateDeviceVersionsAndSeen(profile.deviceId, mergedSnap.hwVersion, mergedSnap.fwVersion, now)
 
-            // 节流采样落库（至少间隔 15s）
-            if (now - lastSampleSavedMs >= 15_000L) {
+            val justConnected = !wasFresh
+            // 上线首帧立即保存一次快照，否则按 15s 节流
+            if (justConnected || now - lastSampleSavedMs >= 15_000L) {
                 saveTelemetrySnapshot(mergedSnap, now, isOnline = true)
                 lastSampleSavedMs = now
             }
@@ -281,6 +382,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
                     snapshot = mergedSnap,
                     freshness = fresh,
                     onlineRemainDisplaySec = remSec,
+                    tickerNowMs = now,
                     isRefreshing = false,
                     lastError = null,
                     sandboxOfflineSimulated = client.sandbox.isOfflineSimulated(),
@@ -289,10 +391,10 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
                 )
             }
 
-            // 仅当存在新事件或手动触发时同步增量事件（eventId 幂等）
+            // 刚连上设备、手动触发、或检测到新事件时执行自动同步与未推送检查
             val maxLocalEv = db.getMaxEventId(profile.deviceId)
-            if (syncEvents || (mergedSnap.supportsEventsApi && mergedSnap.latestEventId > maxLocalEv)) {
-                syncEventsInternal(profile, maxLocalEv)
+            if (justConnected || forceSyncCheck || syncEvents || (mergedSnap.supportsEventsApi && mergedSnap.latestEventId > maxLocalEv)) {
+                performAutoSync(profile, mergedSnap, now, triggeredByConnect = justConnected || forceSyncCheck)
             }
         } else {
             // 离线时严禁把最后已知 state 改写为 idle！
@@ -351,19 +453,139 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         refreshHistoryData()
     }
 
-    private suspend fun syncEventsInternal(profile: DeviceProfile, afterId: Long) {
-        val evRes = client.fetchEvents(profile, afterId)
-        if (evRes.ok && evRes.data != null) {
-            val inserted = db.insertEventsIdempotent(evRes.data)
-            val allEvents = db.queryEvents(profile.deviceId, null, 0L)
-            _uiState.update { it.copy(events = allEvents) }
-            if (inserted > 0) {
-                _toast.tryEmit("已幂等补传 $inserted 条设备浇水事件")
+    private suspend fun performAutoSync(
+        profile: DeviceProfile,
+        snap: DeviceSnapshot,
+        nowMs: Long,
+        triggeredByConnect: Boolean
+    ) {
+        if (isSyncRunning) return
+        isSyncRunning = true
+        _uiState.update { it.copy(autoSyncState = it.autoSyncState.copy(isSyncing = true)) }
+        try {
+            val maxLocalEv = db.getMaxEventId(profile.deviceId)
+            var syncedEvents = 0
+            if (snap.supportsEventsApi) {
+                val evRes = client.fetchEvents(profile, maxLocalEv)
+                if (evRes.ok && evRes.data != null) {
+                    syncedEvents = db.insertEventsIdempotent(evRes.data)
+                    val allEvents = db.queryEvents(profile.deviceId, null, 0L)
+                    _uiState.update { it.copy(events = allEvents) }
+                } else if (evRes.notSupported) {
+                    _uiState.update { st ->
+                        st.copy(snapshot = st.snapshot?.copy(supportsEventsApi = false))
+                    }
+                }
             }
-        } else if (evRes.notSupported) {
-            _uiState.update { st ->
-                st.copy(snapshot = st.snapshot?.copy(supportsEventsApi = false))
+
+            var syncedTelemetry = 0
+            if (snap.supportsTelemetryApi && profile.mode == ConnectionMode.DIRECT_LAN) {
+                val cursorKey = "$KEY_TELEMETRY_CURSOR_PREFIX${profile.deviceId}"
+                val lastCursor = prefs.getLong(cursorKey, 0L)
+                val telRes = client.fetchTelemetry(profile, lastCursor)
+                if (telRes.ok && telRes.data != null) {
+                    val (latestId, samples) = telRes.data
+                    if (samples.isNotEmpty()) {
+                        db.insertTelemetrySamples(samples)
+                        syncedTelemetry = samples.size
+                        refreshHistoryData()
+                    }
+                    if (latestId > lastCursor) {
+                        prefs.edit().putLong(cursorKey, latestId).apply()
+                    }
+                } else if (telRes.notSupported) {
+                    _uiState.update { st ->
+                        st.copy(snapshot = st.snapshot?.copy(supportsTelemetryApi = false))
+                    }
+                }
             }
+
+            // 检查未推送记录并按策略自动推送同步汇总
+            val lastPushedKey = "$KEY_LAST_PUSHED_EVENT_PREFIX${profile.deviceId}"
+            val lastPushMsKey = "$KEY_LAST_PUSH_MS_PREFIX${profile.deviceId}"
+            val lastPushedEventId = prefs.getLong(lastPushedKey, 0L)
+            var lastPushMs = prefs.getLong(lastPushMsKey, 0L)
+            val unpushedEvents = db.queryEvents(profile.deviceId, null, 0L)
+                .filter { it.eventId > lastPushedEventId }
+            val hasNewUnpushed = unpushedEvents.isNotEmpty()
+            var pushNote = ""
+
+            val shouldPush = SafetyRules.shouldAutoPushSync(
+                enabled = _uiState.value.autoPushOnSync,
+                wxProvider = snap.wxProvider,
+                wxHasToken = snap.wxHasToken,
+                hasNewEvents = hasNewUnpushed,
+                lastPushEpochMs = lastPushMs,
+                nowEpochMs = nowMs
+            )
+
+            if (shouldPush && (triggeredByConnect || hasNewUnpushed)) {
+                val totalOnSec = unpushedEvents.sumOf { it.actualOnMs } / 1000.0
+                val installedChs = snap.channels.filter { it.installed }.sortedBy { it.id }
+                val title = if (hasNewUnpushed) {
+                    "浇花同步汇总：新增 ${unpushedEvents.size} 条浇水记录"
+                } else {
+                    "浇花同步监测报告"
+                }
+                val content = buildString {
+                    if (hasNewUnpushed) {
+                        append("未推送浇水记录：${unpushedEvents.size} 条，累计通电 ${SafetyRules.formatDurationSec(totalOnSec)}\n")
+                    } else {
+                        append("设备已上线同步，当前无新增浇水记录\n")
+                    }
+                    installedChs.forEach { ch ->
+                        append("${ch.customName}: ${ch.moisturePct}%\n")
+                    }
+                    append("电池电压: ${String.format("%.2f", snap.batVolt)}V (${snap.batPct}%)")
+                }
+                val pushRes = client.pushSyncSummary(
+                    profile = profile,
+                    title = title,
+                    content = content,
+                    eventIds = unpushedEvents.map { it.eventId }
+                )
+                if (pushRes.ok) {
+                    val newMaxEv = unpushedEvents.maxOfOrNull { it.eventId } ?: lastPushedEventId
+                    lastPushMs = nowMs
+                    prefs.edit()
+                        .putLong(lastPushedKey, maxOf(lastPushedEventId, newMaxEv))
+                        .putLong(lastPushMsKey, nowMs)
+                        .apply()
+                    pushNote = "已自动推送同步汇总"
+                } else if (pushRes.notSupported) {
+                    pushNote = "已同步至 App（固件暂未支持自动推送汇总）"
+                } else {
+                    pushNote = pushRes.message
+                }
+            }
+
+            val summary = buildString {
+                val parts = mutableListOf<String>()
+                if (syncedEvents > 0) parts.add("新记录 $syncedEvents 条")
+                if (syncedTelemetry > 0) parts.add("监测点 $syncedTelemetry 条")
+                if (parts.isEmpty()) parts.add("记录已是最新")
+                append(parts.joinToString(" · "))
+                if (pushNote.isNotEmpty()) append(" · $pushNote")
+            }
+
+            _uiState.update {
+                it.copy(
+                    autoSyncState = AutoSyncState(
+                        isSyncing = false,
+                        lastSyncEpochMs = nowMs,
+                        lastSyncedEvents = syncedEvents,
+                        lastSyncedTelemetry = syncedTelemetry,
+                        lastPushEpochMs = lastPushMs,
+                        lastSummary = summary
+                    )
+                )
+            }
+            if (triggeredByConnect || syncedEvents > 0 || syncedTelemetry > 0) {
+                _toast.tryEmit("自动同步：$summary")
+            }
+        } finally {
+            isSyncRunning = false
+            _uiState.update { it.copy(autoSyncState = it.autoSyncState.copy(isSyncing = false)) }
         }
     }
 
@@ -432,6 +654,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(recentCommands = db.listRecentCommands(profile.deviceId, 50)) }
 
             val res = client.controlPump(profile, channelId, "start", cmdId, ttlSec = 30)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             val finishMs = System.currentTimeMillis()
             val finalStatus = when {
                 res.timedOut -> CmdStatus.UNCONFIRMED
@@ -473,6 +696,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         val now = System.currentTimeMillis()
         viewModelScope.launch {
             val res = client.controlPump(profile, channelId, "stop", cmdId, ttlSec = 15)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             val displayMsg = when {
                 res.timedOut -> "停止指令超时，请刷新确认「$chName」状态"
                 res.ok && wasBusy -> "已停止「$chName」浇水"
@@ -506,6 +730,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         val now = System.currentTimeMillis()
         viewModelScope.launch {
             val res = client.stopAll(profile)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             db.upsertCommandAudit(
                 CommandAudit(
                     commandId = cmdId,
@@ -532,6 +757,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         val now = System.currentTimeMillis()
         viewModelScope.launch {
             val res = client.setSystemHold(profile, enable)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             if (res.notSupported) {
                 _uiState.update { it.copy(localSystemHoldFallback = enable) }
             } else if (res.ok) {
@@ -588,6 +814,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
     // ---------------- 通道配置 Sheet & 校准 ----------------
 
     fun openChannelSheet(channelId: Int) {
+        notifyUserOperation(deviceAlreadyTouched = false)
         _uiState.update { it.copy(editingChannelId = channelId, isChannelDirty = false) }
     }
 
@@ -630,6 +857,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
                 pulseCount = pulseCount,
                 cooldownSec = cooldownSec
             )
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             _toast.tryEmit(res.message)
             _uiState.update { it.copy(isChannelDirty = false) }
             refreshOnce(syncEvents = false)
@@ -672,6 +900,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
                 cooldownSec = ch.cooldownSec
             )
             if (res.ok) {
+                notifyUserOperation(deviceAlreadyTouched = true)
                 _toast.tryEmit(if (wantAuto) "已开启 ${ch.customName} 自动浇水" else "已关闭 ${ch.customName} 自动浇水")
             } else {
                 _toast.tryEmit(res.message)
@@ -737,6 +966,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         val profile = _uiState.value.activeDevice ?: return
         viewModelScope.launch {
             val res = client.calibrateChannel(profile, channelId, type)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             _toast.tryEmit(res.message)
             refreshOnce(syncEvents = false)
         }
@@ -755,6 +985,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         val profile = _uiState.value.activeDevice ?: return
         viewModelScope.launch {
             val res = client.updateSystem(profile, pumpActiveLow, waterGuardEnabled, waterWetHigh, batGuardEnabled, batLowVolt, batCalFactor)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             _toast.tryEmit(res.message)
             refreshOnce(syncEvents = false)
         }
@@ -764,6 +995,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         val profile = _uiState.value.activeDevice ?: return
         viewModelScope.launch {
             val res = client.updatePower(profile, deepSleepEnabled, sleepIntervalMin, onlineWindowMin)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             _toast.tryEmit(res.message)
             // 主动改深睡参数时允许刷新一次锚点
             refreshOnce(syncEvents = false)
@@ -808,6 +1040,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         val profile = _uiState.value.activeDevice ?: return
         viewModelScope.launch {
             val res = client.updateLed(profile, enabled, brightness, statusColor, waterColor, waterSpeed)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             _toast.tryEmit(res.message)
             refreshOnce(syncEvents = false)
         }
@@ -817,6 +1050,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         val profile = _uiState.value.activeDevice ?: return
         viewModelScope.launch {
             val res = client.updateWechat(profile, provider, tokenInput)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             _toast.tryEmit(res.message)
             refreshOnce(syncEvents = false)
         }
@@ -826,6 +1060,7 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         val profile = _uiState.value.activeDevice ?: return
         viewModelScope.launch {
             val res = client.testWechat(profile)
+            if (res.ok) notifyUserOperation(deviceAlreadyTouched = true)
             _toast.tryEmit(res.message)
         }
     }
@@ -1051,9 +1286,178 @@ class WateringViewModel(application: Application) : AndroidViewModel(application
         return sb.toString()
     }
 
+    // ---------------- AP 热点配网 & 局域网自动发现绑定 ----------------
+
+    fun resetProvisioningMessages() {
+        _uiState.update {
+            it.copy(
+                apStatusMessage = null,
+                manualProbeError = null,
+                manualProbeResult = null
+            )
+        }
+    }
+
+    fun checkApHotspotConnection() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isApWorking = true, apStatusMessage = "正在检测设备热点 192.168.4.1…") }
+            val probe = client.probeDevice(AP_DEFAULT_URL, discoveredBy = "设备热点")
+            if (probe.ok && probe.data != null) {
+                _uiState.update {
+                    it.copy(
+                        apStatusReady = true,
+                        apDeviceInfo = probe.data,
+                        apStatusMessage = "已连接设备热点：${probe.data.deviceId}"
+                    )
+                }
+                scanApWifiNetworksInternal()
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isApWorking = false,
+                        apStatusReady = false,
+                        apDeviceInfo = null,
+                        apStatusMessage = "未检测到设备热点，请先将手机连接到 SmartWatering-S3"
+                    )
+                }
+            }
+        }
+    }
+
+    fun scanApWifiNetworks() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isApWorking = true, apStatusMessage = "正在扫描附近 Wi-Fi…") }
+            scanApWifiNetworksInternal()
+        }
+    }
+
+    private suspend fun scanApWifiNetworksInternal() {
+        val scan = client.scanApWifi(AP_DEFAULT_URL)
+        if (scan.ok && scan.data != null) {
+            _uiState.update {
+                it.copy(
+                    isApWorking = false,
+                    apScannedNetworks = scan.data,
+                    apWifiScanNotSupported = false,
+                    apStatusMessage = if (scan.data.isEmpty()) "未扫描到周围 Wi-Fi，可手动输入名称" else "已扫描到 ${scan.data.size} 个 Wi-Fi"
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    isApWorking = false,
+                    apWifiScanNotSupported = scan.notSupported,
+                    apStatusMessage = scan.message
+                )
+            }
+        }
+    }
+
+    fun submitApWifiConfig(ssid: String, password: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isApWorking = true, apStatusMessage = "正在发送 Wi-Fi 配置…") }
+            val res = client.configureApWifi(AP_DEFAULT_URL, ssid, password)
+            _uiState.update {
+                it.copy(
+                    isApWorking = false,
+                    apStatusMessage = res.message
+                )
+            }
+            _toast.tryEmit(res.message)
+        }
+    }
+
+    fun startLanDiscovery() {
+        discoveryJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isDiscoveringLan = true,
+                discoveryProgress = 0 to 1,
+                discoveredDevices = emptyList()
+            )
+        }
+        val priorityUrls = buildList {
+            _uiState.value.activeDevice?.lanBaseUrl?.let { add(it) }
+            add("http://watering.local")
+            add(DEFAULT_LAN_URL)
+        }.distinct()
+
+        discoveryJob = viewModelScope.launch {
+            try {
+                LanDiscoveryScanner.discoverDevices(
+                    context = getApplication(),
+                    client = client,
+                    priorityUrls = priorityUrls,
+                    onFound = { dev ->
+                        _uiState.update { st ->
+                            if (st.discoveredDevices.any { it.deviceId == dev.deviceId }) st
+                            else st.copy(discoveredDevices = st.discoveredDevices + dev)
+                        }
+                    },
+                    onProgress = { done, total ->
+                        _uiState.update { st -> st.copy(discoveryProgress = done to total) }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isDiscoveringLan = false) }
+            }
+        }
+    }
+
+    fun stopLanDiscovery() {
+        discoveryJob?.cancel()
+        discoveryJob = null
+        _uiState.update { it.copy(isDiscoveringLan = false) }
+    }
+
+    fun probeManualIp(ipOrUrl: String) {
+        val trimmed = ipOrUrl.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update { it.copy(manualProbeError = "请输入设备 IP 或域名", manualProbeResult = null) }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isProbingManualIp = true, manualProbeError = null, manualProbeResult = null) }
+            val res = client.probeDevice(trimmed, discoveredBy = "IP 手动查找")
+            if (res.ok && res.data != null) {
+                _uiState.update {
+                    it.copy(
+                        isProbingManualIp = false,
+                        manualProbeResult = res.data,
+                        manualProbeError = null
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isProbingManualIp = false,
+                        manualProbeResult = null,
+                        manualProbeError = res.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun bindConfirmedDevice(device: DiscoveredDevice, customName: String) {
+        stopLanDiscovery()
+        val displayName = customName.trim().ifBlank { DEFAULT_DEVICE_NAME }
+        addOrUpdateDevice(
+            deviceId = device.deviceId,
+            name = displayName,
+            mode = ConnectionMode.DIRECT_LAN,
+            lanUrl = device.baseUrl,
+            backendUrl = _uiState.value.activeDevice?.backendBaseUrl ?: DEFAULT_BACKEND_URL,
+            token = sessionApiTokens[device.deviceId].orEmpty(),
+            activate = true
+        )
+        _toast.tryEmit("已绑定并连接「$displayName」")
+    }
+
     override fun onCleared() {
         pollingJob?.cancel()
         tickerJob?.cancel()
+        discoveryJob?.cancel()
         super.onCleared()
     }
 }

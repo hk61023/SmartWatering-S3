@@ -208,11 +208,68 @@ object SafetyRules {
     }
 
     /**
-     * 脱敏函数：保证审计记录、日志和导出 CSV 绝不包含任何 Token/密钥。
+     * 计算深睡在线窗口剩余比例（0f..1f），供窄倒计时进度条使用。
+     */
+    fun computeOnlineWindowProgress(remainSec: Int, onlineWindowMin: Int): Float {
+        val totalSec = onlineWindowMin.coerceIn(1, 30) * 60f
+        return (remainSec.toFloat() / totalSec).coerceIn(0f, 1f)
+    }
+
+    /**
+     * 基于最后一次状态快照时刻，计算当前 1s ticker 平滑递减后的通道阶段剩余毫秒数。
+     */
+    fun computeTickAdjustedRemainingMs(
+        baseRemainingMs: Long,
+        lastSuccessEpochMs: Long,
+        nowEpochMs: Long
+    ): Long {
+        if (baseRemainingMs <= 0L) return 0L
+        if (lastSuccessEpochMs <= 0L) return baseRemainingMs
+        val elapsed = max(0L, nowEpochMs - lastSuccessEpochMs)
+        return max(0L, baseRemainingMs - elapsed)
+    }
+
+    /**
+     * 基于最后一次状态快照时刻，计算当前 1s ticker 平滑递减后的冷却剩余秒数。
+     */
+    fun computeTickAdjustedCooldownSec(
+        baseCooldownSec: Int,
+        lastSuccessEpochMs: Long,
+        nowEpochMs: Long
+    ): Int {
+        if (baseCooldownSec <= 0) return 0
+        if (lastSuccessEpochMs <= 0L) return baseCooldownSec
+        val elapsedSec = max(0L, (nowEpochMs - lastSuccessEpochMs) / 1000L)
+        return max(0L, baseCooldownSec.toLong() - elapsedSec).toInt()
+    }
+
+    /**
+     * 判定上线同步完成后是否应自动触发微信汇总推送。
+     */
+    fun shouldAutoPushSync(
+        enabled: Boolean,
+        wxProvider: Int,
+        wxHasToken: Boolean,
+        hasNewEvents: Boolean,
+        lastPushEpochMs: Long,
+        nowEpochMs: Long,
+        minIntervalMs: Long = 30 * 60_000L
+    ): Boolean {
+        if (!enabled) return false
+        if (wxProvider == 0 || !wxHasToken) return false
+        if (hasNewEvents) return true
+        return lastPushEpochMs <= 0L || (nowEpochMs - lastPushEpochMs) >= minIntervalMs
+    }
+
+    /**
+     * 脱敏函数：保证审计记录、日志和导出 CSV 绝不包含任何 Token/密码/密钥。
      */
     fun redactSensitive(input: String): String {
         return input
-            .replace(Regex("""(?i)(wxToken|apiToken|X-Api-Token|password|token)\s*[:=]\s*[^\s&,"']+"""), "$1=***")
+            .replace(
+                Regex("""(?i)(wxToken|apiToken|X-Api-Token|STA_PASS|AP_PASS|SendKey|pushid|readkey|password|pass|token)\s*[:=]\s*[^\s&,"']+"""),
+                "$1=***"
+            )
     }
 
     /**

@@ -80,7 +80,8 @@ fun OverviewScreen(
     onOpenChannelSheet: (Int) -> Unit,
     onToggleSimpleAuto: (Int, Boolean) -> Unit,
     onSetChannelInstalled: (Int, Boolean) -> Unit,
-    onGoDevicesTab: () -> Unit
+    onGoDevicesTab: () -> Unit,
+    onOpenProvisioning: (initialTab: Int) -> Unit = {}
 ) {
     if (state.uiMode == UiMode.SIMPLE) {
         SimpleOverviewContent(
@@ -93,7 +94,8 @@ fun OverviewScreen(
             onOpenChannelSheet = onOpenChannelSheet,
             onToggleSimpleAuto = onToggleSimpleAuto,
             onSetChannelInstalled = onSetChannelInstalled,
-            onGoDevicesTab = onGoDevicesTab
+            onGoDevicesTab = onGoDevicesTab,
+            onOpenProvisioning = onOpenProvisioning
         )
     } else {
         ExpertOverviewContent(
@@ -105,7 +107,6 @@ fun OverviewScreen(
             onStopChannel = onStopChannel,
             onStopAll = onStopAll,
             onToggleSystemHold = onToggleSystemHold,
-            onExtendOnline = onExtendOnline,
             onSleepNow = onSleepNow,
             onOpenChannelSheet = onOpenChannelSheet,
             onGoDevicesTab = onGoDevicesTab
@@ -128,7 +129,8 @@ private fun SimpleOverviewContent(
     onOpenChannelSheet: (Int) -> Unit,
     onToggleSimpleAuto: (Int, Boolean) -> Unit,
     onSetChannelInstalled: (Int, Boolean) -> Unit,
-    onGoDevicesTab: () -> Unit
+    onGoDevicesTab: () -> Unit,
+    onOpenProvisioning: (initialTab: Int) -> Unit
 ) {
     val active = state.activeDevice
     val snap = state.snapshot
@@ -187,6 +189,14 @@ private fun SimpleOverviewContent(
                         )
                     }
                 }
+                if (snap?.deepSleepEnabled == true && (state.freshness == Freshness.FRESH || state.freshness == Freshness.STALE)) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    SleepCountdownSlimBar(
+                        remainSec = state.onlineRemainDisplaySec,
+                        onlineWindowMin = snap.onlineWindowMin,
+                        justExtended = state.tickerNowMs < state.onlineAutoExtendedBannerUntilMs
+                    )
+                }
             }
         }
 
@@ -206,16 +216,30 @@ private fun SimpleOverviewContent(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (snap == null) {
-                                "当前未连接设备，请确认手机与浇花器在同一 Wi-Fi，或在「设备」页核对地址。"
-                            } else {
-                                "当前未连接设备，以下为上次数据（不代表水泵已停止）"
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (state.freshness == Freshness.OFFLINE) BraunColors.AlertRed else BraunColors.MustardDark
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (snap == null) {
+                                    "当前未连接设备，请确认手机与浇花器在同一 Wi-Fi，或通过配网/自动搜索绑定。"
+                                } else {
+                                    "当前未连接设备，以下为上次数据（不代表水泵已停止）"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (state.freshness == Freshness.OFFLINE) BraunColors.AlertRed else BraunColors.MustardDark
+                            )
+                            if (snap == null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { onOpenProvisioning(0) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, BraunColors.PineGreen),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(32.dp)
+                                ) {
+                                    Text("去配网 / 自动搜索绑定", fontSize = 11.5.sp, color = BraunColors.PineGreenDark, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -279,6 +303,8 @@ private fun SimpleOverviewContent(
                     channel = ch,
                     guard = guard,
                     isFresh = state.freshness == Freshness.FRESH,
+                    lastSuccessEpochMs = snap?.lastSuccessEpochMs ?: 0L,
+                    tickerNowMs = state.tickerNowMs,
                     onClick = { onOpenChannelSheet(ch.id) },
                     onToggleAuto = { wantAuto -> onToggleSimpleAuto(ch.id, wantAuto) },
                     onStart = { onStartChannel(ch.id) },
@@ -476,17 +502,21 @@ private fun SimplePotCard(
     channel: ChannelSnapshot,
     guard: StartGuardResult,
     isFresh: Boolean,
+    lastSuccessEpochMs: Long,
+    tickerNowMs: Long,
     onClick: () -> Unit,
     onToggleAuto: (Boolean) -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit
 ) {
     val probeAbnormalLow = channel.installed && channel.raw in 1..820 && channel.wetRaw >= 1050
+    val liveRemMs = SafetyRules.computeTickAdjustedRemainingMs(channel.remainingMs, lastSuccessEpochMs, tickerNowMs)
+    val liveCooldownSec = SafetyRules.computeTickAdjustedCooldownSec(channel.cooldownRemainingSec, lastSuccessEpochMs, tickerNowMs)
     val plainStatus = when {
         channel.state == ChannelState.PUMPING -> "正在浇水…"
         channel.state == ChannelState.PAUSING -> "等待土壤吸收…"
         probeAbnormalLow -> "请检查探头接线"
-        channel.cooldownRemainingSec > 0 -> "冷却休息中"
+        liveCooldownSec > 0 -> "冷却休息中"
         channel.moisturePct < channel.thresholdPct -> "偏干待浇水"
         else -> "湿润适宜"
     }
@@ -494,7 +524,7 @@ private fun SimplePotCard(
         channel.state == ChannelState.PUMPING -> Triple(BraunColors.PineGreenSoft, BraunColors.PineGreenDark, BraunColors.PineGreen)
         channel.state == ChannelState.PAUSING -> Triple(BraunColors.MustardSoft, BraunColors.MustardDark, BraunColors.Mustard)
         probeAbnormalLow -> Triple(BraunColors.MustardSoft, BraunColors.MustardDark, BraunColors.Mustard)
-        channel.cooldownRemainingSec > 0 -> Triple(BraunColors.DisabledBg, BraunColors.Muted, BraunColors.Muted)
+        liveCooldownSec > 0 -> Triple(BraunColors.DisabledBg, BraunColors.Muted, BraunColors.Muted)
         channel.moisturePct < channel.thresholdPct -> Triple(BraunColors.MustardSoft, BraunColors.MustardDark, BraunColors.Mustard)
         else -> Triple(BraunColors.PineGreenSoft, BraunColors.PineGreenDark, BraunColors.PineGreen)
     }
@@ -573,18 +603,34 @@ private fun SimplePotCard(
 
         if (channel.isBusy) {
             Spacer(modifier = Modifier.height(8.dp))
+            val stageTotalMs = if (channel.state == ChannelState.PAUSING) {
+                channel.pulsePauseSec.coerceAtLeast(1) * 1000f
+            } else {
+                (channel.pulseOnSec.coerceAtLeast(0.5) * 1000.0).toFloat()
+            }
+            val stageProgress = (1f - (liveRemMs / stageTotalMs)).coerceIn(0f, 1f)
             Text(
-                text = "第 ${channel.currentPulse}/${channel.totalPulses} 次 · 剩余约 ${SafetyRules.formatDurationSec(channel.remainingMs / 1000.0)}",
+                text = "第 ${channel.currentPulse}/${channel.totalPulses} 次 · 剩余约 ${SafetyRules.formatDurationSec(liveRemMs / 1000.0)}",
                 style = TabularNumStyle.copy(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (channel.state == ChannelState.PAUSING) BraunColors.MustardDark else BraunColors.PineGreenDark
                 )
             )
-        } else if (channel.cooldownRemainingSec > 0) {
+            Spacer(modifier = Modifier.height(4.dp))
+            LinearProgressIndicator(
+                progress = { stageProgress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = if (channel.state == ChannelState.PAUSING) BraunColors.Mustard else BraunColors.PineGreen,
+                trackColor = BraunColors.DisabledBg
+            )
+        } else if (liveCooldownSec > 0) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "还需休息 ${channel.cooldownRemainingSec} 秒后可再次浇水",
+                text = "还需休息 ${liveCooldownSec} 秒后可再次浇水",
                 style = TabularNumStyle.copy(fontSize = 11.5.sp, color = BraunColors.Muted)
             )
         }
@@ -676,7 +722,6 @@ private fun ExpertOverviewContent(
     onStopChannel: (Int) -> Unit,
     onStopAll: () -> Unit,
     onToggleSystemHold: (Boolean) -> Unit,
-    onExtendOnline: () -> Unit,
     onSleepNow: () -> Unit,
     onOpenChannelSheet: (Int) -> Unit,
     onGoDevicesTab: () -> Unit
@@ -766,35 +811,25 @@ private fun ExpertOverviewContent(
                 }
 
                 if (snap?.deepSleepEnabled == true) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    SleepCountdownSlimBar(
+                        remainSec = state.onlineRemainDisplaySec,
+                        onlineWindowMin = snap.onlineWindowMin,
+                        justExtended = state.tickerNowMs < state.onlineAutoExtendedBannerUntilMs
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    OutlinedButton(
+                        onClick = onSleepNow,
+                        enabled = (snap.activePump == 0) && state.freshness == Freshness.FRESH,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(34.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        shape = RoundedCornerShape(10.dp)
                     ) {
-                        OutlinedButton(
-                            onClick = onExtendOnline,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, BraunColors.PineGreen)
-                        ) {
-                            Text("续期在线窗口", fontSize = 12.sp, color = BraunColors.PineGreen)
-                        }
-                        OutlinedButton(
-                            onClick = onSleepNow,
-                            enabled = (snap.activePump == 0) && state.freshness == Freshness.FRESH,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("立即休眠", fontSize = 12.sp)
-                        }
+                        Icon(Icons.Rounded.Bedtime, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("立即休眠", fontSize = 12.sp)
                     }
                 }
             }
@@ -957,6 +992,8 @@ private fun ExpertOverviewContent(
                     channel = ch,
                     guard = guard,
                     isStaleOrOffline = state.freshness != Freshness.FRESH,
+                    lastSuccessEpochMs = snap?.lastSuccessEpochMs ?: 0L,
+                    tickerNowMs = state.tickerNowMs,
                     onClick = { onOpenChannelSheet(ch.id) },
                     onStart = { onStartChannel(ch.id) },
                     onStop = { onStopChannel(ch.id) }
@@ -1081,6 +1118,8 @@ private fun ChannelOverviewCard(
     channel: ChannelSnapshot,
     guard: StartGuardResult,
     isStaleOrOffline: Boolean,
+    lastSuccessEpochMs: Long,
+    tickerNowMs: Long,
     onClick: () -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit
@@ -1244,21 +1283,39 @@ private fun ChannelOverviewCard(
             )
         }
 
-        // 运行中/间歇中进度条
+        // 运行中/间歇中窄进度条与每秒平滑倒计时
+        val liveRemMs = SafetyRules.computeTickAdjustedRemainingMs(channel.remainingMs, lastSuccessEpochMs, tickerNowMs)
+        val liveCooldownSec = SafetyRules.computeTickAdjustedCooldownSec(channel.cooldownRemainingSec, lastSuccessEpochMs, tickerNowMs)
         if (channel.isBusy) {
             Spacer(modifier = Modifier.height(8.dp))
+            val stageTotalMs = if (channel.state == ChannelState.PAUSING) {
+                channel.pulsePauseSec.coerceAtLeast(1) * 1000f
+            } else {
+                (channel.pulseOnSec.coerceAtLeast(0.5) * 1000.0).toFloat()
+            }
+            val stageProgress = (1f - (liveRemMs / stageTotalMs)).coerceIn(0f, 1f)
             Text(
-                text = "第 ${channel.currentPulse}/${channel.totalPulses} 次 · ${if (channel.state == ChannelState.PAUSING) "间歇倒计时" else "出水倒计时"} ${SafetyRules.formatDurationSec(channel.remainingMs / 1000.0)}",
+                text = "第 ${channel.currentPulse}/${channel.totalPulses} 次 · ${if (channel.state == ChannelState.PAUSING) "间歇倒计时" else "出水倒计时"} ${SafetyRules.formatDurationSec(liveRemMs / 1000.0)}",
                 style = TabularNumStyle.copy(
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = if (channel.state == ChannelState.PAUSING) BraunColors.MustardDark else BraunColors.PineGreenDark
                 )
             )
-        } else if (channel.cooldownRemainingSec > 0) {
+            Spacer(modifier = Modifier.height(4.dp))
+            LinearProgressIndicator(
+                progress = { stageProgress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = if (channel.state == ChannelState.PAUSING) BraunColors.Mustard else BraunColors.PineGreen,
+                trackColor = BraunColors.DisabledBg
+            )
+        } else if (liveCooldownSec > 0) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "冷却剩余 ${channel.cooldownRemainingSec}s",
+                text = "冷却剩余 ${liveCooldownSec}s",
                 style = TabularNumStyle.copy(fontSize = 11.sp, color = BraunColors.MustardDark)
             )
         }
@@ -1309,5 +1366,59 @@ private fun ChannelOverviewCard(
                 Text("停止", fontSize = 12.sp, color = BraunColors.AlertRed, fontWeight = FontWeight.SemiBold)
             }
         }
+    }
+}
+
+/**
+ * 窄倒计时进度条：无操作时平滑递减，到达 0 后设备进入休眠；任意操作自动续期。
+ */
+@Composable
+private fun SleepCountdownSlimBar(
+    remainSec: Int,
+    onlineWindowMin: Int,
+    justExtended: Boolean
+) {
+    val progress = SafetyRules.computeOnlineWindowProgress(remainSec, onlineWindowMin)
+    val barColor = when {
+        remainSec <= 10 -> BraunColors.AlertRed
+        remainSec < 30 -> BraunColors.Mustard
+        else -> BraunColors.PineGreen
+    }
+    val labelText = if (justExtended) {
+        "已自动续期"
+    } else {
+        "无操作自动休眠倒计时"
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = labelText,
+                fontSize = 10.5.sp,
+                fontWeight = if (justExtended) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (justExtended) BraunColors.PineGreenDark else BraunColors.Muted
+            )
+            Text(
+                text = SafetyRules.formatCountdown(remainSec),
+                style = TabularNumStyle.copy(
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = barColor
+                )
+            )
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        LinearProgressIndicator(
+            progress = { progress },
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(999.dp)),
+            color = barColor,
+            trackColor = BraunColors.DisabledBg
+        )
     }
 }

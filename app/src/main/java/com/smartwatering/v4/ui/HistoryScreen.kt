@@ -1,7 +1,6 @@
 package com.smartwatering.v4.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,10 +24,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,7 +42,8 @@ import java.util.Locale
 @Composable
 fun HistoryScreen(
     state: MainUiState,
-    onChangeFilter: (channelId: Int, hours: Int) -> Unit
+    onChangeFilter: (channelId: Int, hours: Int) -> Unit,
+    onManualSync: () -> Unit = {}
 ) {
     val isSimple = state.uiMode == UiMode.SIMPLE
     val allChannels = state.snapshot?.channels?.sortedBy { it.id }.orEmpty()
@@ -80,13 +78,51 @@ fun HistoryScreen(
             if (isSimple) {
                 SectionHeader(
                     title = "浇水记录与湿度变化",
-                    subtitle = "空白段代表当时未连接或休眠省电"
+                    subtitle = "点击或拖动曲线可查看任意时刻数值；空白段代表离线/休眠"
                 )
             } else {
                 SectionHeader(
                     title = "历史趋势与浇水事件",
                     subtitle = "设备: ${state.activeDevice?.deviceId ?: "-"} · 离线/休眠段留白不连线，仅统计通电秒数"
                 )
+            }
+        }
+
+        // 上线自动同步与未推送检查状态条
+        item {
+            val sync = state.autoSyncState
+            BraunCard(contentPadding = 10.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        val timeText = if (sync.lastSyncEpochMs > 0L) {
+                            SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date(sync.lastSyncEpochMs))
+                        } else "尚未同步"
+                        Text(
+                            text = if (sync.isSyncing) "正在同步记录与监测数据…" else "最近自动同步：$timeText",
+                            style = TabularNumStyle.copy(fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = BraunColors.Ink)
+                        )
+                        if (sync.lastSummary.isNotBlank()) {
+                            Text(
+                                text = sync.lastSummary,
+                                fontSize = 10.5.sp,
+                                color = BraunColors.Muted
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onManualSync,
+                        enabled = !sync.isSyncing,
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text("检查同步", fontSize = 11.sp, color = BraunColors.PineGreen)
+                    }
+                }
             }
         }
 
@@ -173,11 +209,15 @@ fun HistoryScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
-                LineChartCanvas(
+                EnhancedLineChart(
                     samples = state.historySamples,
                     minVal = 0f,
                     maxVal = 100f,
                     thresholdVal = activeChThreshold.toFloat(),
+                    thresholdLabel = if (isSimple) "自动线 $activeChThreshold%" else "阈值 $activeChThreshold%",
+                    windowHours = state.historyHoursFilter,
+                    unitSuffix = "%",
+                    valueFormatter = { it.toInt().toString() },
                     lineColor = BraunColors.PineGreen,
                     valueSelector = { if (it.isOnline) it.moisturePct?.toFloat() else null }
                 )
@@ -212,11 +252,15 @@ fun HistoryScreen(
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
-                LineChartCanvas(
+                EnhancedLineChart(
                     samples = state.batterySamples,
                     minVal = 3.0f,
                     maxVal = 4.3f,
                     thresholdVal = batLow,
+                    thresholdLabel = "低电 ${String.format("%.2f", batLow)}V",
+                    windowHours = state.historyHoursFilter,
+                    unitSuffix = "V",
+                    valueFormatter = { String.format("%.2f", it) },
                     lineColor = BraunColors.Ink,
                     thresholdColor = BraunColors.AlertRed,
                     valueSelector = { if (it.isOnline) it.batVolt?.toFloat() else null }
@@ -288,84 +332,6 @@ private fun FilterChip(
                 color = if (selected) Color.White else BraunColors.Ink,
                 maxLines = 1
             )
-        }
-    }
-}
-
-@Composable
-private fun LineChartCanvas(
-    samples: List<TelemetrySample>,
-    minVal: Float,
-    maxVal: Float,
-    thresholdVal: Float,
-    lineColor: Color,
-    thresholdColor: Color = BraunColors.Mustard,
-    valueSelector: (TelemetrySample) -> Float?
-) {
-    val gridColor = BraunColors.Border
-    if (samples.isEmpty()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(140.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(BraunColors.CardSubtle),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("暂无采样数据", fontSize = 12.sp, color = BraunColors.Muted)
-        }
-        return
-    }
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(150.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(BraunColors.CardSubtle)
-            .padding(horizontal = 10.dp, vertical = 12.dp)
-    ) {
-        val w = size.width
-        val h = size.height
-        val span = (maxVal - minVal).coerceAtLeast(0.1f)
-
-        for (i in 0..4) {
-            val y = h * (i / 4f)
-            drawLine(color = gridColor, start = Offset(0f, y), end = Offset(w, y), strokeWidth = 1f)
-        }
-
-        val thNorm = ((thresholdVal - minVal) / span).coerceIn(0f, 1f)
-        val thY = h * (1f - thNorm)
-        drawLine(
-            color = thresholdColor,
-            start = Offset(0f, thY),
-            end = Offset(w, thY),
-            strokeWidth = 2.5f,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
-        )
-
-        val denom = (samples.size - 1).coerceAtLeast(1)
-        var prev: Offset? = null
-        samples.forEachIndexed { idx, s ->
-            val v = valueSelector(s)
-            if (v == null) {
-                prev = null
-            } else {
-                val x = w * (idx.toFloat() / denom.toFloat())
-                val norm = ((v - minVal) / span).coerceIn(0f, 1f)
-                val y = h * (1f - norm)
-                val cur = Offset(x, y)
-                if (prev != null) {
-                    drawLine(
-                        color = lineColor,
-                        start = prev!!,
-                        end = cur,
-                        strokeWidth = 4f,
-                        cap = StrokeCap.Round
-                    )
-                }
-                drawCircle(color = lineColor, radius = 4f, center = cur)
-                prev = cur
-            }
         }
     }
 }

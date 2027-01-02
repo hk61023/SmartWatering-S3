@@ -6,9 +6,12 @@ import com.smartwatering.v4.model.ChannelState
 import com.smartwatering.v4.model.ConnectionMode
 import com.smartwatering.v4.model.DeviceProfile
 import com.smartwatering.v4.model.DeviceSnapshot
+import com.smartwatering.v4.model.DiscoveredDevice
 import com.smartwatering.v4.model.EventSourceTag
+import com.smartwatering.v4.model.TelemetrySample
 import com.smartwatering.v4.model.V4HardwareSpec
 import com.smartwatering.v4.model.WateringEvent
+import com.smartwatering.v4.model.WifiScanNetwork
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
@@ -51,6 +54,14 @@ class DeviceClient(
     // ESP32-S3 80MHz 发起外部 HTTPS（如微信推送）耗时较长，单独放宽读超时且仍禁自动重试
     private val longTimeoutClient: OkHttpClient = httpClient.newBuilder()
         .readTimeout(12, TimeUnit.SECONDS)
+        .build()
+
+    // 局域网发现与手动 IP 探测专用短超时客户端（仍禁自动重试）
+    private val probeClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(1200, TimeUnit.MILLISECONDS)
+        .readTimeout(1800, TimeUnit.MILLISECONDS)
+        .writeTimeout(1500, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -627,6 +638,188 @@ class DeviceClient(
         postSimple(req, "已向 V4 后台注册设备")
     }
 
+    // ---------------- 遥测历史增量同步 / 自动推送汇总 ----------------
+
+    suspend fun fetchTelemetry(
+        profile: DeviceProfile,
+        afterId: Long
+    ): ClientResult<Pair<Long, List<TelemetrySample>>> = withContext(Dispatchers.IO) {
+        if (profile.mode != ConnectionMode.DIRECT_LAN) {
+            return@withContext ClientResult(ok = false, notSupported = true, message = "仅局域网直连支持拉取设备历史遥测")
+        }
+        val url = "${normalizeUrl(profile.lanBaseUrl)}/api/telemetry?afterId=$afterId"
+        val req = Request.Builder().url(url).get().attachOptionalToken(profile.apiToken).build()
+        val (success, code, pair) = executeRequest(req)
+        val (body, timedOut) = pair
+        if (code == 404) {
+            return@withContext ClientResult(
+                ok = false,
+                httpCode = 404,
+                notSupported = true,
+                message = "当前固件暂不支持 /api/telemetry（已降级为本地采样）"
+            )
+        }
+        if (!success) {
+            return@withContext ClientResult(
+                ok = false,
+                httpCode = code,
+                timedOut = timedOut,
+                message = extractHumanMessage(body, false, code, "同步监测数据成功", "同步监测数据失败")
+            )
+        }
+        runCatching {
+            val root = JSONObject(body)
+            val devId = root.optString("deviceId", profile.deviceId).ifBlank { profile.deviceId }
+            val arr = root.optJSONArray("samples") ?: root.optJSONArray("telemetry") ?: JSONArray()
+            val (maxId, samples) = parseTelemetryArray(arr, devId)
+            val respLatest = maxOf(
+                maxId,
+                root.optLong("latestSampleId", 0L),
+                root.optLong("latestId", 0L)
+            )
+            respLatest to samples
+        }.fold(
+            onSuccess = { ClientResult(ok = true, data = it, httpCode = code, message = "监测数据已同步") },
+            onFailure = { ClientResult(ok = false, httpCode = code, message = "监测数据格式解析失败") }
+        )
+    }
+
+    suspend fun pushSyncSummary(
+        profile: DeviceProfile,
+        title: String,
+        content: String,
+        eventIds: List<Long>
+    ): ClientResult<String> = withContext(Dispatchers.IO) {
+        if (profile.mode == ConnectionMode.SANDBOX) {
+            return@withContext ClientResult(ok = true, data = "沙盒模拟自动推送汇总成功", httpCode = 200, message = "沙盒模拟自动推送汇总成功")
+        }
+        if (profile.mode != ConnectionMode.DIRECT_LAN) {
+            return@withContext ClientResult(ok = false, notSupported = true, message = "仅局域网直连支持触发设备推送汇总")
+        }
+        val fb = FormBody.Builder()
+            .add("title", SafetyRules.redactSensitive(title))
+            .add("content", SafetyRules.redactSensitive(content))
+            .add("eventIds", eventIds.joinToString(","))
+            .build()
+        val url = "${normalizeUrl(profile.lanBaseUrl)}/api/push_sync"
+        val req = Request.Builder().url(url).post(fb).attachOptionalToken(profile.apiToken).build()
+        val (success, code, pair) = executeRequest(req, longTimeoutClient)
+        val (body, timedOut) = pair
+        if (code == 404) {
+            return@withContext ClientResult(
+                ok = false,
+                httpCode = 404,
+                notSupported = true,
+                message = "已同步至 App（固件暂未支持自动推送汇总接口）"
+            )
+        }
+        val msg = extractHumanMessage(body, success, code, "已自动推送同步汇总", "自动推送汇总失败")
+        ClientResult(ok = success, data = if (success) msg else null, httpCode = code, timedOut = timedOut, message = msg)
+    }
+
+    // ---------------- 局域网探测 & AP 热点配网 ----------------
+
+    suspend fun probeDevice(
+        rawUrlOrIp: String,
+        discoveredBy: String,
+        apiToken: String = ""
+    ): ClientResult<DiscoveredDevice> = withContext(Dispatchers.IO) {
+        val baseUrl = normalizeUrl(rawUrlOrIp)
+        if (baseUrl.length <= 8) {
+            return@withContext ClientResult(ok = false, message = "请输入有效的 IP 或地址")
+        }
+        val url = "$baseUrl/api/status"
+        val req = Request.Builder().url(url).get().attachOptionalToken(apiToken).build()
+        val (success, code, pair) = executeRequest(req, probeClient)
+        val (body, timedOut) = pair
+        if (!success || body.isBlank()) {
+            val err = when {
+                code == 401 -> "设备需要验证 API Token"
+                timedOut -> "连接超时，未检测到浇花器"
+                else -> "未在该地址检测到 WaterS3 设备"
+            }
+            return@withContext ClientResult(ok = false, httpCode = code, timedOut = timedOut, message = err)
+        }
+        runCatching {
+            val json = JSONObject(body)
+            parseDiscoveredDeviceJson(json, baseUrl, discoveredBy)
+        }.fold(
+            onSuccess = { dev ->
+                if (dev != null) ClientResult(ok = true, data = dev, httpCode = code, message = "已发现设备 ${dev.deviceId}")
+                else ClientResult(ok = false, httpCode = code, message = "该地址响应的不是 WaterS3 浇花器")
+            },
+            onFailure = { ClientResult(ok = false, httpCode = code, message = "该地址响应内容无法识别为浇花器") }
+        )
+    }
+
+    suspend fun scanApWifi(
+        apBaseUrl: String = "http://192.168.4.1"
+    ): ClientResult<List<WifiScanNetwork>> = withContext(Dispatchers.IO) {
+        val url = "${normalizeUrl(apBaseUrl)}/api/wifi/scan"
+        val req = Request.Builder().url(url).get().build()
+        val (success, code, pair) = executeRequest(req, longTimeoutClient)
+        val (body, timedOut) = pair
+        if (code == 404) {
+            return@withContext ClientResult(
+                ok = false,
+                httpCode = 404,
+                notSupported = true,
+                message = "当前固件暂不支持扫描周围 Wi-Fi，可手动输入名称"
+            )
+        }
+        if (!success || body.isBlank()) {
+            return@withContext ClientResult(
+                ok = false,
+                httpCode = code,
+                timedOut = timedOut,
+                message = extractHumanMessage(body, false, code, "扫描完成", "扫描 Wi-Fi 失败，请确认已连上设备热点")
+            )
+        }
+        runCatching {
+            val root = JSONObject(body)
+            val arr = root.optJSONArray("networks") ?: root.optJSONArray("ssids") ?: JSONArray()
+            parseWifiScanArray(arr)
+        }.fold(
+            onSuccess = { ClientResult(ok = true, data = it, httpCode = code, message = "已扫描到 ${it.size} 个 Wi-Fi") },
+            onFailure = { ClientResult(ok = false, httpCode = code, message = "Wi-Fi 列表解析失败") }
+        )
+    }
+
+    suspend fun configureApWifi(
+        apBaseUrl: String = "http://192.168.4.1",
+        ssid: String,
+        password: String
+    ): ClientResult<String> = withContext(Dispatchers.IO) {
+        val cleanSsid = ssid.trim()
+        if (cleanSsid.isEmpty()) {
+            return@withContext ClientResult(ok = false, message = "请输入家庭 Wi-Fi 名称 (SSID)")
+        }
+        val fb = FormBody.Builder()
+            .add("ssid", cleanSsid)
+            .add("password", password)
+            .build()
+        val url = "${normalizeUrl(apBaseUrl)}/api/wifi/config"
+        val req = Request.Builder().url(url).post(fb).build()
+        val (success, code, pair) = executeRequest(req, longTimeoutClient)
+        val (body, timedOut) = pair
+        if (code == 404) {
+            return@withContext ClientResult(
+                ok = false,
+                httpCode = 404,
+                notSupported = true,
+                message = "当前固件暂不支持在线修改 Wi-Fi（请升级固件后重试，或使用局域网搜索/IP 查找绑定）"
+            )
+        }
+        val msg = extractHumanMessage(
+            body,
+            success,
+            code,
+            "Wi-Fi 配置已发送至设备，请切回家庭 Wi-Fi 后搜索绑定",
+            "下发 Wi-Fi 配置失败"
+        )
+        ClientResult(ok = success, data = if (success) msg else null, httpCode = code, timedOut = timedOut, message = msg)
+    }
+
     private fun postSimple(
         request: Request,
         okMsg: String,
@@ -806,6 +999,144 @@ class DeviceClient(
                 )
             }
             return out
+        }
+
+        /**
+         * 解析设备探测响应（/api/status），严格验证是否为 WaterS3 浇花器。
+         */
+        fun parseDiscoveredDeviceJson(
+            json: JSONObject,
+            baseUrl: String,
+            discoveredBy: String
+        ): DiscoveredDevice? {
+            val channels = json.optJSONArray("channels") ?: return null
+            if (channels.length() == 0) return null
+            val hasMarker = json.has("deviceId") || json.has("uptimeSec") || json.has("hwVersion")
+            if (!hasMarker) return null
+
+            val hostPart = baseUrl
+                .removePrefix("http://")
+                .removePrefix("https://")
+                .substringBefore("/")
+                .substringBefore(":")
+            val ip = json.optString("ip", "").ifBlank { hostPart }
+            val fallbackId = "WS3-LEGACY-${ip.replace(".", "-")}"
+            val deviceId = json.optString("deviceId", "").ifBlank { fallbackId }
+            val hw = json.optString("hwVersion", V4HardwareSpec.HW_VERSION).ifBlank { V4HardwareSpec.HW_VERSION }
+            val fw = json.optString("fwVersion", V4HardwareSpec.DEFAULT_FW_FALLBACK).ifBlank { V4HardwareSpec.DEFAULT_FW_FALLBACK }
+            val ssid = json.optString("ssid", "")
+            val wifiMode = json.optString("wifiMode", "STA")
+
+            return DiscoveredDevice(
+                deviceId = deviceId,
+                ip = ip,
+                baseUrl = baseUrl.trimEnd('/'),
+                hwVersion = hw,
+                fwVersion = fw,
+                ssid = ssid,
+                wifiMode = wifiMode,
+                discoveredBy = discoveredBy
+            )
+        }
+
+        /**
+         * 解析 /api/wifi/scan 返回的 networks 数组（按 rssi 降序、去重 SSID）。
+         */
+        fun parseWifiScanArray(arr: JSONArray?): List<WifiScanNetwork> {
+            if (arr == null) return emptyList()
+            val bySsid = linkedMapOf<String, WifiScanNetwork>()
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                val network = when (item) {
+                    is JSONObject -> {
+                        val ssid = item.optString("ssid", "").trim()
+                        if (ssid.isEmpty()) null else WifiScanNetwork(
+                            ssid = ssid,
+                            rssi = item.optInt("rssi", -75),
+                            secure = item.optBoolean("secure", item.optInt("enc", 1) != 0)
+                        )
+                    }
+                    is String -> {
+                        val ssid = item.trim()
+                        if (ssid.isEmpty()) null else WifiScanNetwork(ssid = ssid, rssi = -70, secure = true)
+                    }
+                    else -> null
+                } ?: continue
+                val existing = bySsid[network.ssid]
+                if (existing == null || network.rssi > existing.rssi) {
+                    bySsid[network.ssid] = network
+                }
+            }
+            return bySsid.values.sortedByDescending { it.rssi }
+        }
+
+        /**
+         * 解析 /api/telemetry 返回的监测采样记录（兼容整帧多通道与单通道格式）。
+         */
+        fun parseTelemetryArray(arr: JSONArray?, deviceId: String): Pair<Long, List<TelemetrySample>> {
+            if (arr == null) return 0L to emptyList()
+            val out = mutableListOf<TelemetrySample>()
+            var maxSampleId = 0L
+            val nowMs = System.currentTimeMillis()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val sampleId = maxOf(o.optLong("sampleId", 0L), o.optLong("id", 0L))
+                if (sampleId > maxSampleId) maxSampleId = sampleId
+                val rawEpoch = o.optLong("epochMs", 0L)
+                val rtcSec = o.optLong("rtcSec", 0L)
+                val epochMs = when {
+                    rawEpoch > 0L -> rawEpoch
+                    rtcSec > 1_700_000_000L -> rtcSec * 1000L
+                    else -> nowMs
+                }
+                val isOnline = o.optBoolean("isOnline", true)
+
+                val chArr = o.optJSONArray("channels")
+                if (chArr != null) {
+                    for (j in 0 until chArr.length()) {
+                        val c = chArr.optJSONObject(j) ?: continue
+                        val chId = c.optInt("id", c.optInt("channelId", j + 1)).coerceIn(1, 3)
+                        out.add(
+                            TelemetrySample(
+                                deviceId = deviceId,
+                                channelId = chId,
+                                epochMs = epochMs,
+                                raw = c.optInt("raw", 0),
+                                moisturePct = if (isOnline && c.has("moisturePct")) c.optInt("moisturePct") else null,
+                                batVolt = null,
+                                isOnline = isOnline
+                            )
+                        )
+                    }
+                    if (o.has("batVolt")) {
+                        out.add(
+                            TelemetrySample(
+                                deviceId = deviceId,
+                                channelId = 0,
+                                epochMs = epochMs,
+                                raw = 0,
+                                moisturePct = null,
+                                batVolt = if (isOnline) o.optDouble("batVolt") else null,
+                                isOnline = isOnline
+                            )
+                        )
+                    }
+                } else {
+                    val chId = o.optInt("channelId", 0).coerceIn(0, 3)
+                    out.add(
+                        TelemetrySample(
+                            deviceId = deviceId,
+                            channelId = chId,
+                            epochMs = epochMs,
+                            raw = o.optInt("raw", 0),
+                            moisturePct = if (isOnline && chId in 1..3 && o.has("moisturePct")) o.optInt("moisturePct") else null,
+                            batVolt = if (isOnline && chId == 0 && o.has("batVolt")) o.optDouble("batVolt") else null,
+                            isOnline = isOnline
+                        )
+                    )
+                }
+            }
+            return maxSampleId to out
         }
     }
 }

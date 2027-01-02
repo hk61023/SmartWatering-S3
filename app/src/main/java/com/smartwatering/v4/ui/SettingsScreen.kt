@@ -60,7 +60,8 @@ fun SettingsScreen(
     onSaveWechat: (provider: Int, tokenInput: String) -> Unit,
     onTestWechat: () -> Unit,
     onUpdatePollInterval: (Int) -> Unit,
-    onExportCsv: () -> String
+    onExportCsv: () -> String,
+    onToggleAutoPushOnSync: (Boolean) -> Unit = {}
 ) {
     val ctx = LocalContext.current
     val isSimple = state.uiMode == UiMode.SIMPLE
@@ -240,6 +241,13 @@ fun SettingsScreen(
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SettingSwitch(
+                        title = "连上时自动推送同步汇总",
+                        subtitle = "连上设备自动检查未推送记录与监测数据并推送微信（需配置密钥）",
+                        checked = state.autoPushOnSync,
+                        onChange = onToggleAutoPushOnSync
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -497,6 +505,13 @@ fun SettingsScreen(
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SettingSwitch(
+                        title = "上线自动推送未同步记录与监测数据",
+                        subtitle = "App 连上设备时自动检查未推送记录并触发微信汇总推送",
+                        checked = state.autoPushOnSync,
+                        onChange = onToggleAutoPushOnSync
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {

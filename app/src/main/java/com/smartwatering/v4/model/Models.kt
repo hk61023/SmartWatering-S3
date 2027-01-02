@@ -255,6 +255,7 @@ data class DeviceSnapshot(
     val activePump: Int = 0,
     val supportsEventsApi: Boolean = true,
     val supportsSystemHoldApi: Boolean = true,
+    val supportsTelemetryApi: Boolean = true,
     val lastSuccessEpochMs: Long = 0L,
     val channels: List<ChannelSnapshot> = emptyList()
 )
@@ -368,3 +369,38 @@ enum class AcceptanceScenario(val title: String, val description: String) {
     OFFLINE_SYNC_EVENTS("7. 离线失联与事件补传", "断开模拟网络→离线启泵 CANCELLED_OFFLINE→恢复后按 eventId 幂等补传"),
     EXPIRED_CMD_AND_HOLD("8. 过期命令与持久停机锁", "演示 ttlSec=0 拒执行(409)，以及 stop_all 与 systemHold 差异")
 }
+
+/**
+ * 上线自动同步与推送状态摘要
+ */
+data class AutoSyncState(
+    val isSyncing: Boolean = false,
+    val lastSyncEpochMs: Long = 0L,
+    val lastSyncedEvents: Int = 0,
+    val lastSyncedTelemetry: Int = 0,
+    val lastPushEpochMs: Long = 0L,
+    val lastSummary: String = ""
+)
+
+/**
+ * 局域网自动发现或手动 IP 探测到的 ESP32 设备信息（用户确认后再绑定）
+ */
+data class DiscoveredDevice(
+    val deviceId: String,
+    val ip: String,
+    val baseUrl: String,
+    val hwVersion: String,
+    val fwVersion: String,
+    val ssid: String,
+    val wifiMode: String,
+    val discoveredBy: String
+)
+
+/**
+ * AP 热点配网扫描到的周围 Wi-Fi 网络
+ */
+data class WifiScanNetwork(
+    val ssid: String,
+    val rssi: Int,
+    val secure: Boolean
+)

@@ -7,8 +7,12 @@ import com.smartwatering.v4.domain.SafetyRules
 import com.smartwatering.v4.model.AcceptanceScenario
 import com.smartwatering.v4.model.ChannelState
 import com.smartwatering.v4.model.Freshness
+import com.smartwatering.v4.model.TelemetrySample
 import com.smartwatering.v4.model.WATER_PRESETS
 import com.smartwatering.v4.model.WX_PROVIDER_OPTIONS
+import com.smartwatering.v4.ui.TelemetryChartMath
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -324,5 +328,105 @@ class AutomatedV4AcceptanceTest {
         assertEquals("关闭", map[0])
         assertEquals("PushPlus", map[1])
         assertEquals("Server酱", map[2])
+    }
+
+    // ---------------- 6. v4.4.0 新增功能单测 ----------------
+
+    @Test
+    fun onlineWindowProgressAndSmoothTickCountdown() {
+        assertEquals(1.0f, SafetyRules.computeOnlineWindowProgress(300, 5), 0.001f)
+        assertEquals(0.5f, SafetyRules.computeOnlineWindowProgress(150, 5), 0.001f)
+        assertEquals(0.0f, SafetyRules.computeOnlineWindowProgress(0, 5), 0.001f)
+        assertEquals(1.0f, SafetyRules.computeOnlineWindowProgress(999, 5), 0.001f)
+
+        val baseTime = 1_000_000L
+        assertEquals(3500L, SafetyRules.computeTickAdjustedRemainingMs(5000L, baseTime, baseTime + 1500L))
+        assertEquals(0L, SafetyRules.computeTickAdjustedRemainingMs(5000L, baseTime, baseTime + 8000L))
+        assertEquals(42, SafetyRules.computeTickAdjustedCooldownSec(60, baseTime, baseTime + 18_500L))
+        assertEquals(0, SafetyRules.computeTickAdjustedCooldownSec(10, baseTime, baseTime + 20_000L))
+    }
+
+    @Test
+    fun autoPushSyncPolicyAndRedaction() {
+        val now = 2_000_000L
+        assertFalse(SafetyRules.shouldAutoPushSync(false, 2, true, true, 0L, now))
+        assertFalse(SafetyRules.shouldAutoPushSync(true, 0, true, true, 0L, now))
+        assertFalse(SafetyRules.shouldAutoPushSync(true, 2, false, true, 0L, now))
+        assertTrue(SafetyRules.shouldAutoPushSync(true, 2, true, true, now - 1000L, now))
+        assertFalse(SafetyRules.shouldAutoPushSync(true, 2, true, false, now - 60_000L, now))
+        assertTrue(SafetyRules.shouldAutoPushSync(true, 2, true, false, now - 31 * 60_000L, now))
+
+        val raw = "ssid=Home STA_PASS=mySecret123 password=abc456 wxToken=tok789 SendKey=sk000"
+        val redacted = SafetyRules.redactSensitive(raw)
+        assertFalse(redacted.contains("mySecret123"))
+        assertFalse(redacted.contains("abc456"))
+        assertFalse(redacted.contains("tok789"))
+        assertFalse(redacted.contains("sk000"))
+    }
+
+    @Test
+    fun telemetryChartMath_segmentsAndAxisTicks() {
+        val t0 = 1_700_000_000_000L
+        val samples = listOf(
+            TelemetrySample(deviceId = "WS3-1", channelId = 1, epochMs = t0, raw = 2000, moisturePct = 40, batVolt = null, isOnline = true),
+            TelemetrySample(deviceId = "WS3-1", channelId = 1, epochMs = t0 + 60_000L, raw = 1950, moisturePct = 45, batVolt = null, isOnline = true),
+            TelemetrySample(deviceId = "WS3-1", channelId = 1, epochMs = t0 + 120_000L, raw = 0, moisturePct = null, batVolt = null, isOnline = false),
+            TelemetrySample(deviceId = "WS3-1", channelId = 1, epochMs = t0 + 180_000L, raw = 1900, moisturePct = 50, batVolt = null, isOnline = true),
+            TelemetrySample(deviceId = "WS3-1", channelId = 1, epochMs = t0 + 30 * 60_000L, raw = 2100, moisturePct = 35, batVolt = null, isOnline = true)
+        )
+        val segments = TelemetryChartMath.buildSegments(samples, { it.moisturePct?.toFloat() }, maxGapMs = 15 * 60_000L)
+        assertEquals("离线点与超大间隔都必须断开成 3 段", 3, segments.size)
+        assertEquals(2, segments[0].size)
+        assertEquals(1, segments[1].size)
+        assertEquals(1, segments[2].size)
+
+        val yTicks = TelemetryChartMath.computeYAxisTicks(0f, 100f, 4)
+        assertEquals(listOf(0f, 25f, 50f, 75f, 100f), yTicks)
+
+        val xTicks = TelemetryChartMath.computeXAxisTicks(t0, t0 + 4 * 3600_000L, 5)
+        assertEquals(5, xTicks.size)
+        assertEquals(t0, xTicks.first())
+        assertEquals(t0 + 4 * 3600_000L, xTicks.last())
+    }
+
+    @Test
+    fun deviceClient_probeAndWifiScanParsing() {
+        val statusJson = JSONObject()
+            .put("deviceId", "WS3-AABBCCDDEEFF")
+            .put("hwVersion", "V4")
+            .put("fwVersion", "V2.4")
+            .put("ip", "192.168.31.188")
+            .put("wifiMode", "STA")
+            .put("ssid", "MyHome")
+            .put("channels", JSONArray().put(JSONObject().put("id", 1)))
+        val discovered = DeviceClient.parseDiscoveredDeviceJson(statusJson, "http://192.168.31.188/", "局域网扫描")
+        assertNotNull(discovered)
+        assertEquals("WS3-AABBCCDDEEFF", discovered!!.deviceId)
+        assertEquals("http://192.168.31.188", discovered.baseUrl)
+
+        val nonDeviceJson = JSONObject().put("hello", "world")
+        assertNull(DeviceClient.parseDiscoveredDeviceJson(nonDeviceJson, "http://192.168.31.1", "局域网扫描"))
+
+        val scanArr = JSONArray()
+            .put(JSONObject().put("ssid", "HomeNet").put("rssi", -68).put("secure", true))
+            .put(JSONObject().put("ssid", "HomeNet").put("rssi", -52).put("secure", true))
+            .put(JSONObject().put("ssid", "Guest").put("rssi", -75).put("secure", false))
+        val networks = DeviceClient.parseWifiScanArray(scanArr)
+        assertEquals(2, networks.size)
+        assertEquals("HomeNet", networks[0].ssid)
+        assertEquals(-52, networks[0].rssi)
+        assertEquals("Guest", networks[1].ssid)
+        assertFalse(networks[1].secure)
+
+        val telArr = JSONArray().put(
+            JSONObject()
+                .put("sampleId", 12)
+                .put("epochMs", 1_700_000_120_000L)
+                .put("batVolt", 3.95)
+                .put("channels", JSONArray().put(JSONObject().put("id", 1).put("raw", 2200).put("moisturePct", 44)))
+        )
+        val (latestId, telSamples) = DeviceClient.parseTelemetryArray(telArr, "WS3-AABBCCDDEEFF")
+        assertEquals(12L, latestId)
+        assertEquals(2, telSamples.size)
     }
 }
