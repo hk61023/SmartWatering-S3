@@ -1,7 +1,9 @@
-# SmartWatering-S3 双层转接母板 · Android 管理端 App
+# SmartWatering-S3 四层转接母板 · Android 管理端 App
 #嘉立创EDA AI生态热身赛
 
-面向 **SmartWatering-S3 双层转接母板（WaterS3 V4 / ESP32-S3）** 智能多路自动浇花系统的原生 Android 管理端应用，采用 **Kotlin + Jetpack Compose (Material 3) + OkHttp + SQLite** 开发，整体采用博朗复古科技风设计（风格 C）。
+面向 **SmartWatering-S3 四层转接母板（WaterS3 V4 / ESP32-S3）** 智能多路自动浇花系统的原生 Android 管理端应用，采用 **Kotlin + Jetpack Compose (Material 3) + OkHttp + SQLite** 开发，整体采用博朗复古科技风设计（风格 C）。
+
+V4 母板采用四层 PCB。打样文件 `Gerber-Review.zip` 中的四个铜层依次为顶层（GTL）、内层 1（G1）、内层 2（G2）和底层（GBL）。
 
 ## 下载与安装
 
@@ -65,6 +67,10 @@ Windows (PowerShell)：
 - Y5230 非接触式水位传感器 `5V` 输出必须经分压电阻（如 `2×10kΩ`）后再接入 ESP32-S3 `GPIO15`。
 - 可调升压模块接入负载前，请务必先用万用表确认输出电压为 `5.0V`。
 - `J6` 为 `GPIO5/6/12/13` 复用排针，并非第 4 路独立水泵通道。
+
+## 文档更新记录
+
+- 2027-01-03 更正：WaterS3 V4 转接母板的铜层数由原文的“双层”更正为“四层”。本次仅修订文档，未修改硬件设计或 App。同步更正仓库简介及 v4.2.0、v4.3.0 发布说明。
 
 ## 开源协议
 
